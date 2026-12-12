@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { getScarfLfxImportConfig } from '../config'
+
 export const LFX_TABLES = [
   'totals',
   'versions',
@@ -11,16 +13,7 @@ export const LFX_TABLES = [
 
 export type LfxTable = (typeof LFX_TABLES)[number]
 
-export const LEDGER_STATUSES = [
-  'pending',
-  'claimed',
-  'importing',
-  'done',
-  'superseded',
-  'failed',
-] as const
-
-export type LedgerStatus = (typeof LEDGER_STATUSES)[number]
+export type LedgerStatus = 'pending' | 'claimed' | 'importing' | 'done' | 'superseded' | 'failed'
 
 export const successMarkerSchema = z.object({
   table: z.enum(LFX_TABLES),
@@ -87,24 +80,6 @@ export interface S3Location {
   prefix: string
 }
 
-export interface ScarfLfxS3Config {
-  uri: string
-  region: string
-  endpoint: string | undefined
-  accessKeyId: string
-  secretAccessKey: string
-  presignTtlSec: number
-}
+export type ScarfLfxImportConfig = ReturnType<typeof getScarfLfxImportConfig>
 
-export interface ScarfLfxImportConfig {
-  s3: ScarfLfxS3Config
-  tinybirdToken: string
-  concurrency: number
-  discoveryIntervalSec: number
-  idleSleepSec: number
-  lookbackDays: number
-  maxAttempts: number
-  retryDelaySec: number
-  leaseMinutes: number
-  jobTimeoutSec: number
-}
+export type ScarfLfxS3Config = ScarfLfxImportConfig['s3']

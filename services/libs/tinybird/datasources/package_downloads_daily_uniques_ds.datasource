@@ -1,6 +1,6 @@
 DESCRIPTION >
-    - `package_downloads_daily_uniques` holds unique downloader sketches per package and day.
-    - Filled by `package_downloads_daily_uniques_mv` from `package_downloaders_daily_landing`; shares its daily partition key so replaces cascade.
+    - `package_downloads_daily_uniques_ds` holds unique downloader sketches per package and day.
+    - Filled by `package_downloads_daily_uniques_MV` from `package_downloaders_daily_landing`; shares its daily partition key so replaces cascade.
     - `packageId` is the Scarf package ID.
     - `date` is the UTC download day.
     - `downloadersUniqState` is a `uniqCombined(14)` state; read it with `uniqCombinedMerge(14)`.

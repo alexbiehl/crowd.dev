@@ -49,26 +49,32 @@ export interface ImportCall {
   options: { mode: 'append' | 'replace'; format?: string; replaceCondition?: string }
 }
 
+export interface WaitCall {
+  jobId: string
+  pollMs: number
+  timeoutMs: number
+}
+
 export interface FakeTinybird extends TinybirdApi {
   imports: ImportCall[]
+  waits: WaitCall[]
   sql: string[]
-  jobs: TinybirdJob[]
+  job: TinybirdJob
   answer: (sql: string) => Record<string, unknown>[]
 }
 
 export function fakeTinybird(answer: (sql: string) => Record<string, unknown>[]): FakeTinybird {
   const fake: FakeTinybird = {
     imports: [],
+    waits: [],
     sql: [],
-    jobs: [
-      {
-        id: 'job-1',
-        status: 'done',
-        quarantine_rows: 0,
-        invalid_lines: 0,
-        statistics: { row_count: 4 },
-      },
-    ],
+    job: {
+      id: 'job-1',
+      status: 'done',
+      quarantine_rows: 0,
+      invalid_lines: 0,
+      statistics: { row_count: 4 },
+    },
     answer,
     async importDatasourceFromUrl(name, url, options) {
       fake.imports.push({ name, url, options })
@@ -79,8 +85,15 @@ export function fakeTinybird(answer: (sql: string) => Record<string, unknown>[])
         status: 'waiting',
       } as TinybirdJobResponse
     },
-    async getJob() {
-      return fake.jobs.length > 1 ? (fake.jobs.shift() as TinybirdJob) : fake.jobs[0]
+    async waitForJobCompletion(jobId, pollMs = 5000, timeoutMs = 300000) {
+      fake.waits.push({ jobId, pollMs, timeoutMs })
+      if (fake.job.status === 'error') {
+        throw new Error(`Tinybird job ${jobId} failed: ${fake.job.error || 'Unknown error'}`)
+      }
+      if (fake.job.status !== 'done') {
+        throw new Error(`Timeout waiting for job ${jobId} to complete after ${timeoutMs}ms`)
+      }
+      return fake.job
     },
     async executeSql<T>(sql: string): Promise<T> {
       fake.sql.push(sql)

@@ -118,19 +118,26 @@ export class TinybirdClient {
    * @param jobId - The job ID to wait for
    * @param pollInterval - How often to check job status in ms (default: 5000)
    * @param maxWaitTime - Maximum time to wait in ms (default: 300000 = 5 minutes)
+   * @param shouldStop - Stops waiting with an error once it returns true (default: never)
+   * @returns The finished job
    */
-  private async waitForJobCompletion(
+  async waitForJobCompletion(
     jobId: string,
     pollInterval = 5000,
     maxWaitTime = 300000,
-  ): Promise<void> {
+    shouldStop: () => boolean = () => false,
+  ): Promise<TinybirdJob> {
     const startTime = Date.now()
 
     log.info(`Waiting for job ${jobId} to complete...`)
 
     while (Date.now() - startTime < maxWaitTime) {
+      if (shouldStop()) {
+        throw new Error(`Stopped waiting for job ${jobId}`)
+      }
+
       try {
-        const response = await axios.get(`${this.host}/v0/jobs/${jobId}`, {
+        const response = await axios.get<TinybirdJob>(`${this.host}/v0/jobs/${jobId}`, {
           headers: this.getHeaders(),
           httpsAgent: TinybirdClient.httpsAgent,
         })
@@ -140,7 +147,7 @@ export class TinybirdClient {
 
         if (status === 'done') {
           log.info(`Job ${jobId} completed successfully`)
-          return
+          return jobData
         } else if (status === 'error') {
           const errorMsg = jobData.error || 'Unknown error'
           log.error(`Job ${jobId} failed with error: ${errorMsg}`)
@@ -453,20 +460,6 @@ export class TinybirdClient {
       async () =>
         axios.post<TinybirdJobResponse>(`${this.host}/v0/datasources?${query}`, form.toString(), {
           headers: this.getHeaders('application/x-www-form-urlencoded'),
-          responseType: 'json',
-          httpsAgent: TinybirdClient.httpsAgent,
-        }),
-      withRetry,
-    )
-
-    return result.data
-  }
-
-  async getJob(jobId: string, withRetry = true): Promise<TinybirdJob> {
-    const result = await this.withRetry(
-      async () =>
-        axios.get<TinybirdJob>(`${this.host}/v0/jobs/${encodeURIComponent(jobId)}`, {
-          headers: this.getHeaders(),
           responseType: 'json',
           httpsAgent: TinybirdClient.httpsAgent,
         }),

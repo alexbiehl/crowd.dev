@@ -1,7 +1,7 @@
 import { QueryExecutor } from '@crowd/data-access-layer/src/queryExecutor'
 import { getServiceChildLogger } from '@crowd/logging'
 
-import { ensureDayPartitions, insertDiscoveredRuns, supersedeOlderPendingRuns } from './ledger'
+import { insertDiscoveredRuns, supersedeOlderPendingRuns } from './ledger'
 import { ObjectStore, toS3Uri } from './s3'
 import {
   DiscoveredRun,
@@ -118,7 +118,6 @@ export async function discoverRuns(
   }
 
   const days = [...new Set(runs.map((r) => r.day))]
-  await ensureDayPartitions(qx, days)
   const inserted = await insertDiscoveredRuns(qx, runs)
   const superseded = await supersedeOlderPendingRuns(qx, days)
 

@@ -2,36 +2,7 @@ import { QueryExecutor } from '@crowd/data-access-layer/src/queryExecutor'
 
 import { DiscoveredRun, ImportResult, LedgerRun, LfxTable } from './types'
 
-const PARTITION_LOCK_KEY = 'scarf_lfx_import_ledger:partitions'
 const CLAIM_LOCK_KEY = 'scarf_lfx_import_ledger:claim'
-
-export function partitionName(day: string): string {
-  return `scarf_lfx_import_ledger_p${day.replace(/-/g, '')}`
-}
-
-function nextDay(day: string): string {
-  const d = new Date(`${day}T00:00:00Z`)
-  d.setUTCDate(d.getUTCDate() + 1)
-  return d.toISOString().slice(0, 10)
-}
-
-export async function ensureDayPartitions(qx: QueryExecutor, days: string[]): Promise<void> {
-  const unique = [...new Set(days)].sort()
-  if (unique.length === 0) return
-
-  await qx.tx(async (tx) => {
-    await tx.selectOne('SELECT pg_advisory_xact_lock(hashtext($(key)))', {
-      key: PARTITION_LOCK_KEY,
-    })
-    for (const day of unique) {
-      await tx.result(
-        `CREATE TABLE IF NOT EXISTS $(partition:name) PARTITION OF scarf_lfx_import_ledger
-         FOR VALUES FROM ($(from)) TO ($(to))`,
-        { partition: partitionName(day), from: day, to: nextDay(day) },
-      )
-    }
-  })
-}
 
 export async function insertDiscoveredRuns(
   qx: QueryExecutor,
@@ -64,14 +35,14 @@ export async function supersedeOlderPendingRuns(
     `UPDATE scarf_lfx_import_ledger l
      SET status = 'superseded', superseded_by = newest.export_id, updated_at = NOW()
      FROM (
-       SELECT day, table_name, max(export_id) AS export_id
+       SELECT DISTINCT ON (day, table_name) day, table_name, export_id, exported_at
        FROM scarf_lfx_import_ledger
        WHERE day = ANY($(days)::date[])
-       GROUP BY day, table_name
+       ORDER BY day, table_name, exported_at DESC, export_id DESC
      ) newest
      WHERE l.day = newest.day
        AND l.table_name = newest.table_name
-       AND l.export_id < newest.export_id
+       AND (l.exported_at, l.export_id) < (newest.exported_at, newest.export_id)
        AND l.status IN ('pending', 'failed')`,
     { days },
   )
@@ -80,8 +51,7 @@ export async function supersedeOlderPendingRuns(
 // The advisory lock serialises claims so two runs of one table and day are never imported at once.
 export async function claimNextRun(
   qx: QueryExecutor,
-  maxAttempts: number,
-  leaseMinutes: number,
+  options: { maxAttempts: number; leaseMinutes: number; sinceDay: string },
 ): Promise<LedgerRun | null> {
   return qx.tx(async (tx) => {
     await tx.selectOne('SELECT pg_advisory_xact_lock(hashtext($(key)))', { key: CLAIM_LOCK_KEY })
@@ -95,15 +65,18 @@ export async function claimNextRun(
        FROM (
          SELECT c.day, c.table_name, c.export_id
          FROM scarf_lfx_import_ledger c
-         WHERE (
+         WHERE c.day >= $(sinceDay)::date
+           AND (
              c.status = 'pending'
              OR (c.status = 'failed' AND c.attempts < $(maxAttempts) AND c.next_attempt_at <= NOW())
              OR (c.status IN ('claimed', 'importing')
+                 AND c.attempts < $(maxAttempts)
                  AND c.processing_started_at < NOW() - $(leaseMinutes) * interval '1 minute')
            )
            AND NOT EXISTS (
              SELECT 1 FROM scarf_lfx_import_ledger n
-             WHERE n.day = c.day AND n.table_name = c.table_name AND n.export_id > c.export_id
+             WHERE n.day = c.day AND n.table_name = c.table_name
+               AND (n.exported_at, n.export_id) > (c.exported_at, c.export_id)
            )
            AND NOT EXISTS (
              SELECT 1 FROM scarf_lfx_import_ledger s
@@ -120,7 +93,7 @@ export async function claimNextRun(
        RETURNING l.day::text AS day, l.table_name AS "table", l.export_id AS "exportId",
                  l.status, l.data_uri AS "dataUri", l.rows, l.downloads_count AS "downloadsCount",
                  l.packages, l.attempts, l.processing_started_at AS "processingStartedAt"`,
-      { maxAttempts, leaseMinutes },
+      options,
     )
     return row ? toLedgerRun(row) : null
   })
@@ -161,16 +134,27 @@ export async function markImporting(
   qx: QueryExecutor,
   run: LedgerRun,
   datasource: string,
-  jobId: string,
 ): Promise<boolean> {
   const updated = await qx.result(
     `UPDATE scarf_lfx_import_ledger
-     SET status = 'importing', tinybird_datasource = $(datasource), tinybird_job_id = $(jobId),
+     SET status = 'importing', tinybird_datasource = $(datasource), tinybird_job_id = NULL,
          updated_at = NOW()
      WHERE ${OWNED_BY_CLAIM}`,
-    { ...claimParams(run), datasource, jobId },
+    { ...claimParams(run), datasource },
   )
   return updated === 1
+}
+
+export async function recordTinybirdJob(
+  qx: QueryExecutor,
+  run: LedgerRun,
+  jobId: string,
+): Promise<void> {
+  await qx.result(
+    `UPDATE scarf_lfx_import_ledger SET tinybird_job_id = $(jobId), updated_at = NOW()
+     WHERE day = $(day) AND table_name = $(table) AND export_id = $(exportId)`,
+    { ...claimParams(run), jobId },
+  )
 }
 
 export async function markDone(
@@ -192,7 +176,10 @@ export async function markDone(
     await tx.result(
       `UPDATE scarf_lfx_import_ledger
        SET status = 'superseded', superseded_by = $(exportId), updated_at = NOW()
-       WHERE day = $(day) AND table_name = $(table) AND export_id < $(exportId)
+       WHERE day = $(day) AND table_name = $(table)
+         AND (exported_at, export_id) < (
+           SELECT exported_at, export_id FROM scarf_lfx_import_ledger
+           WHERE day = $(day) AND table_name = $(table) AND export_id = $(exportId))
          AND status IN ('pending', 'done', 'failed')`,
       claimParams(run),
     )
@@ -200,7 +187,7 @@ export async function markDone(
   })
 }
 
-export function serializeImportError(err: unknown): Record<string, unknown> {
+function serializeImportError(err: unknown): Record<string, unknown> {
   if (err instanceof Error) {
     return { name: err.name, message: err.message, stack: err.stack }
   }

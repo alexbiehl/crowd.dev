@@ -2,14 +2,17 @@ import { QueryExecutor } from '@crowd/data-access-layer/src/queryExecutor'
 import { TinybirdClient, TinybirdJob } from '@crowd/database'
 import { getServiceChildLogger } from '@crowd/logging'
 
-import { markImporting } from './ledger'
+import { markImporting, recordTinybirdJob } from './ledger'
 import { ObjectStore, parseS3Uri } from './s3'
 import { TABLE_TARGETS, cascadeSql, isWithinTtl, replaceCondition, verificationSql } from './tables'
 import { ImportResult, LedgerRun } from './types'
 
 const log = getServiceChildLogger('scarf-lfx-importer')
 
-export type TinybirdApi = Pick<TinybirdClient, 'importDatasourceFromUrl' | 'getJob' | 'executeSql'>
+export type TinybirdApi = Pick<
+  TinybirdClient,
+  'importDatasourceFromUrl' | 'waitForJobCompletion' | 'executeSql'
+>
 
 export interface ImportDeps {
   qx: QueryExecutor
@@ -19,7 +22,7 @@ export interface ImportDeps {
   jobTimeoutSec: number
   jobPollMs: number
   now: () => Date
-  sleep: (ms: number) => Promise<void>
+  isShuttingDown: () => boolean
 }
 
 export class LostClaimError extends Error {
@@ -73,22 +76,6 @@ export async function precheckParquet(store: ObjectStore, run: LedgerRun): Promi
     throw new VerificationError(`Parquet file is missing columns: ${missing.join(', ')}`)
   }
   expectEqual('Parquet row count', parquet.rows, run.rows, 'the file')
-}
-
-export async function waitForJob(deps: ImportDeps, jobId: string): Promise<TinybirdJob> {
-  const deadline = deps.now().getTime() + deps.jobTimeoutSec * 1000
-  for (;;) {
-    const job = await deps.tinybird.getJob(jobId)
-    if (job.status === 'done') return job
-    if (job.status === 'error' || job.status === 'cancelled') {
-      const detail = job.error ?? job.errors?.join('; ') ?? 'no error message'
-      throw new Error(`Tinybird job ${jobId} ended with status ${job.status}: ${detail}`)
-    }
-    if (deps.now().getTime() >= deadline) {
-      throw new Error(`Tinybird job ${jobId} did not finish within ${deps.jobTimeoutSec}s`)
-    }
-    await deps.sleep(deps.jobPollMs)
-  }
 }
 
 function verifyAppend(
@@ -151,12 +138,17 @@ export async function importRun(deps: ImportDeps, run: LedgerRun): Promise<Impor
   const url = await deps.store.presignGet(bucket, key, deps.presignTtlSec)
   const condition = replaceCondition(run.table, run.day)
 
+  if (!(await markImporting(deps.qx, run, target.datasource))) {
+    throw new LostClaimError(run)
+  }
+
   const response = await deps.tinybird.importDatasourceFromUrl(target.datasource, url, {
     mode: target.mode,
     format: 'parquet',
     replaceCondition: condition,
   })
   const jobId = response.job_id ?? response.id
+  await recordTinybirdJob(deps.qx, run, jobId)
   log.info(
     {
       table: run.table,
@@ -168,11 +160,12 @@ export async function importRun(deps: ImportDeps, run: LedgerRun): Promise<Impor
     'Tinybird import started',
   )
 
-  if (!(await markImporting(deps.qx, run, target.datasource, jobId))) {
-    throw new LostClaimError(run)
-  }
-
-  const job = await waitForJob(deps, jobId)
+  const job = await deps.tinybird.waitForJobCompletion(
+    jobId,
+    deps.jobPollMs,
+    deps.jobTimeoutSec * 1000,
+    deps.isShuttingDown,
+  )
   const verified = await verifyImport(deps, run, job)
 
   return { datasource: target.datasource, jobId, ...verified }

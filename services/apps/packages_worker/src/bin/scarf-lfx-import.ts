@@ -1,7 +1,7 @@
 import { TinybirdClient } from '@crowd/database'
 import { getServiceLogger } from '@crowd/logging'
 
-import { getScarfLfxImportConfig } from '../config'
+import { getPackagesTinybirdToken, getScarfLfxImportConfig } from '../config'
 import { getPackagesDb } from '../db'
 import { runScarfLfxImport } from '../scarf-lfx'
 import { createObjectStore, createS3Client, parseS3Uri } from '../scarf-lfx/s3'
@@ -46,11 +46,12 @@ const main = async () => {
       qx,
       location,
       store: createObjectStore(createS3Client(config.s3)),
-      tinybird: new TinybirdClient(config.tinybirdToken),
+      tinybird: new TinybirdClient(getPackagesTinybirdToken()),
       presignTtlSec: config.s3.presignTtlSec,
       jobTimeoutSec: config.jobTimeoutSec,
       jobPollMs: JOB_POLL_MS,
       now: () => new Date(),
+      isShuttingDown: () => shuttingDown,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     },
     config,

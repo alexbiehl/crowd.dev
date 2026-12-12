@@ -46,7 +46,7 @@ export const TABLE_TARGETS: Record<LfxTable, TableTarget> = {
     hasDownloadsCount: false,
     hasPackages: true,
     ttlDays: 7,
-    cascadeDatasource: 'package_downloads_daily_uniques',
+    cascadeDatasource: 'package_downloads_daily_uniques_ds',
   },
   company_attributes: {
     datasource: 'scarf_companies',

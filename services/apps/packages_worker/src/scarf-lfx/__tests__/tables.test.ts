@@ -40,7 +40,7 @@ describe('cascadeSql', () => {
   it('checks the uniques rollup after a downloaders replace', () => {
     expect(cascadeSql('downloaders', '2026-12-10')).toBe(
       'SELECT count() AS rows, uniqExact(packageId) AS packages ' +
-        'FROM package_downloads_daily_uniques WHERE toYYYYMMDD(date) = 20261210 FORMAT JSON',
+        'FROM package_downloads_daily_uniques_ds WHERE toYYYYMMDD(date) = 20261210 FORMAT JSON',
     )
     expect(cascadeSql('totals', '2026-12-10')).toBeUndefined()
   })

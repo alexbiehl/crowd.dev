@@ -3,23 +3,31 @@ import { getServiceChildLogger } from '@crowd/logging'
 
 import { discoverRuns, subtractDays } from './discovery'
 import { ImportDeps, LostClaimError, importRun } from './importer'
-import { claimNextRun, markDone, markFailed } from './ledger'
+import { claimNextRun, markDone, markFailed, releaseClaim } from './ledger'
 import { ObjectStore } from './s3'
 import { S3Location, ScarfLfxImportConfig } from './types'
 
 const log = getServiceChildLogger('scarf-lfx-import')
 
-export interface WorkerDeps extends ImportDeps {
+interface WorkerDeps extends ImportDeps {
   location: S3Location
+  sleep: (ms: number) => Promise<void>
 }
 
-export type ProcessOutcome = 'idle' | 'done' | 'failed' | 'lost'
+export type ProcessOutcome = 'idle' | 'done' | 'failed' | 'lost' | 'released'
 
 export async function processNextRun(
   deps: ImportDeps,
-  config: Pick<ScarfLfxImportConfig, 'maxAttempts' | 'leaseMinutes' | 'retryDelaySec'>,
+  config: Pick<
+    ScarfLfxImportConfig,
+    'maxAttempts' | 'leaseMinutes' | 'retryDelaySec' | 'lookbackDays'
+  >,
 ): Promise<ProcessOutcome> {
-  const run = await claimNextRun(deps.qx, config.maxAttempts, config.leaseMinutes)
+  const run = await claimNextRun(deps.qx, {
+    maxAttempts: config.maxAttempts,
+    leaseMinutes: config.leaseMinutes,
+    sinceDay: subtractDays(today(deps.now()), config.lookbackDays),
+  })
   if (!run) return 'idle'
 
   const logContext = {
@@ -42,10 +50,19 @@ export async function processNextRun(
       log.warn({ ...logContext, err }, 'Claim lost during import')
       return 'lost'
     }
+    if (deps.isShuttingDown()) {
+      await releaseClaim(deps.qx, run)
+      log.info({ ...logContext, err }, 'Shutting down; claim released')
+      return 'released'
+    }
     log.error({ ...logContext, err }, 'Run import failed')
     await markFailed(deps.qx, run, err, config.retryDelaySec)
     return 'failed'
   }
+}
+
+function today(now: Date): string {
+  return now.toISOString().slice(0, 10)
 }
 
 export async function runDiscoveryOnce(
@@ -55,8 +72,7 @@ export async function runDiscoveryOnce(
   lookbackDays: number,
   now: Date,
 ) {
-  const today = now.toISOString().slice(0, 10)
-  const result = await discoverRuns(qx, store, location, subtractDays(today, lookbackDays))
+  const result = await discoverRuns(qx, store, location, subtractDays(today(now), lookbackDays))
   log.info(result, 'Discovery pass finished')
   return result
 }
@@ -96,7 +112,7 @@ async function importLoop(
 }
 
 async function sleepUnlessShuttingDown(
-  deps: Pick<ImportDeps, 'sleep'>,
+  deps: Pick<WorkerDeps, 'sleep'>,
   totalMs: number,
   isShuttingDown: () => boolean,
 ): Promise<void> {

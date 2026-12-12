@@ -1,7 +1,5 @@
 import { LlmModelType } from '@crowd/types'
 
-import type { ScarfLfxImportConfig } from './scarf-lfx/types'
-
 function requireEnv(name: string): string {
   const val = process.env[name]
   if (!val) throw new Error(`Missing required environment variable: ${name}`)
@@ -164,8 +162,8 @@ export function getScorecardConfig() {
   }
 }
 
-export function getScarfLfxImportConfig(): ScarfLfxImportConfig {
-  const config: ScarfLfxImportConfig = {
+export function getScarfLfxImportConfig() {
+  const config = {
     s3: {
       uri: requireEnv('SCARF_LFX_S3_URI'),
       region: requireEnv('SCARF_LFX_S3_REGION'),
@@ -174,7 +172,6 @@ export function getScarfLfxImportConfig(): ScarfLfxImportConfig {
       secretAccessKey: requireEnv('SCARF_LFX_S3_SECRET_ACCESS_KEY'),
       presignTtlSec: requireEnvInt('SCARF_LFX_PRESIGN_TTL_SEC'),
     },
-    tinybirdToken: requireEnv('SCARF_LFX_TB_TOKEN'),
     concurrency: requireEnvInt('SCARF_LFX_IMPORT_CONCURRENCY'),
     discoveryIntervalSec: requireEnvInt('SCARF_LFX_DISCOVERY_INTERVAL_SEC'),
     idleSleepSec: requireEnvInt('SCARF_LFX_IDLE_SLEEP_SEC'),
