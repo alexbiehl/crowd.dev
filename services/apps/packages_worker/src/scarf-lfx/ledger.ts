@@ -1,8 +1,6 @@
 import { QueryExecutor } from '@crowd/data-access-layer/src/queryExecutor'
 
-import { DiscoveredRun, ImportResult, LedgerRun, LfxTable } from './types'
-
-const CLAIM_LOCK_KEY = 'scarf_lfx_import_ledger:claim'
+import { DiscoveredRun, ImportResult, LedgerRun, LfxTable, RunKey } from './types'
 
 export async function insertDiscoveredRuns(
   qx: QueryExecutor,
@@ -48,55 +46,47 @@ export async function supersedeOlderPendingRuns(
   )
 }
 
-// The advisory lock serialises claims so two runs of one table and day are never imported at once.
-export async function claimNextRun(
-  qx: QueryExecutor,
-  options: { maxAttempts: number; leaseMinutes: number; sinceDay: string },
-): Promise<LedgerRun | null> {
-  return qx.tx(async (tx) => {
-    await tx.selectOne('SELECT pg_advisory_xact_lock(hashtext($(key)))', { key: CLAIM_LOCK_KEY })
-    const row = await tx.selectOneOrNone(
-      `UPDATE scarf_lfx_import_ledger l
-       SET status = 'claimed',
-           processing_started_at = date_trunc('milliseconds', NOW()),
-           attempts = l.attempts + 1,
-           error = NULL,
-           updated_at = NOW()
-       FROM (
-         SELECT c.day, c.table_name, c.export_id
-         FROM scarf_lfx_import_ledger c
-         WHERE c.day >= $(sinceDay)::date
-           AND (
-             c.status = 'pending'
-             OR (c.status = 'failed' AND c.attempts < $(maxAttempts) AND c.next_attempt_at <= NOW())
-             OR (c.status IN ('claimed', 'importing')
-                 AND c.attempts < $(maxAttempts)
-                 AND c.processing_started_at < NOW() - $(leaseMinutes) * interval '1 minute')
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM scarf_lfx_import_ledger n
-             WHERE n.day = c.day AND n.table_name = c.table_name
-               AND (n.exported_at, n.export_id) > (c.exported_at, c.export_id)
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM scarf_lfx_import_ledger s
-             WHERE s.day = c.day AND s.table_name = c.table_name AND s.export_id <> c.export_id
-               AND s.status IN ('claimed', 'importing')
-               AND s.processing_started_at >= NOW() - $(leaseMinutes) * interval '1 minute'
-           )
-         ORDER BY c.day, c.table_name
-         LIMIT 1
-         FOR UPDATE SKIP LOCKED
-       ) picked
-       WHERE l.day = picked.day AND l.table_name = picked.table_name
-         AND l.export_id = picked.export_id
-       RETURNING l.day::text AS day, l.table_name AS "table", l.export_id AS "exportId",
-                 l.status, l.data_uri AS "dataUri", l.rows, l.downloads_count AS "downloadsCount",
-                 l.packages, l.attempts, l.processing_started_at AS "processingStartedAt"`,
-      options,
-    )
-    return row ? toLedgerRun(row) : null
-  })
+// Newest pending or in-flight run per table and day. In-flight runs are listed too, so a run
+// whose workflow died mid-import is picked up again; the per-table-and-day workflow ID keeps
+// a live import from being started twice.
+export async function listRunsToImport(qx: QueryExecutor, sinceDay: string): Promise<RunKey[]> {
+  return qx.select(
+    `SELECT c.day::text AS day, c.table_name AS "table", c.export_id AS "exportId"
+     FROM scarf_lfx_import_ledger c
+     WHERE c.day >= $(sinceDay)::date
+       AND c.status IN ('pending', 'claimed', 'importing')
+       AND NOT EXISTS (
+         SELECT 1 FROM scarf_lfx_import_ledger n
+         WHERE n.day = c.day AND n.table_name = c.table_name
+           AND (n.exported_at, n.export_id) > (c.exported_at, c.export_id)
+       )
+     ORDER BY c.day, c.table_name`,
+    { sinceDay },
+  )
+}
+
+// Returns null when the run is done, superseded, failed or no longer the newest of its day.
+export async function claimRun(qx: QueryExecutor, key: RunKey): Promise<LedgerRun | null> {
+  const row = await qx.selectOneOrNone(
+    `UPDATE scarf_lfx_import_ledger l
+     SET status = 'claimed',
+         processing_started_at = date_trunc('milliseconds', NOW()),
+         attempts = l.attempts + 1,
+         error = NULL,
+         updated_at = NOW()
+     WHERE l.day = $(day) AND l.table_name = $(table) AND l.export_id = $(exportId)
+       AND l.status IN ('pending', 'claimed', 'importing')
+       AND NOT EXISTS (
+         SELECT 1 FROM scarf_lfx_import_ledger n
+         WHERE n.day = l.day AND n.table_name = l.table_name
+           AND (n.exported_at, n.export_id) > (l.exported_at, l.export_id)
+       )
+     RETURNING l.day::text AS day, l.table_name AS "table", l.export_id AS "exportId",
+               l.status, l.data_uri AS "dataUri", l.rows, l.downloads_count AS "downloadsCount",
+               l.packages, l.attempts, l.processing_started_at AS "processingStartedAt"`,
+    key,
+  )
+  return row ? toLedgerRun(row) : null
 }
 
 function toNumberOrNull(value: unknown): number | null {
@@ -114,12 +104,13 @@ function toLedgerRun(row: Record<string, unknown>): LedgerRun {
     downloadsCount: toNumberOrNull(row.downloadsCount),
     packages: toNumberOrNull(row.packages),
     attempts: Number(row.attempts),
-    processingStartedAt: row.processingStartedAt as Date,
+    processingStartedAt: new Date(row.processingStartedAt as string | Date).toISOString(),
   }
 }
 
 const OWNED_BY_CLAIM = `day = $(day) AND table_name = $(table) AND export_id = $(exportId)
-  AND status IN ('claimed', 'importing') AND processing_started_at = $(processingStartedAt)`
+  AND status IN ('claimed', 'importing')
+  AND processing_started_at = $(processingStartedAt)::timestamptz`
 
 function claimParams(run: LedgerRun) {
   return {
@@ -198,19 +189,12 @@ export async function markFailed(
   qx: QueryExecutor,
   run: LedgerRun,
   err: unknown,
-  retryDelaySec: number,
 ): Promise<boolean> {
   const updated = await qx.result(
     `UPDATE scarf_lfx_import_ledger
-     SET status = 'failed', error = $(error)::jsonb,
-         next_attempt_at = NOW() + $(delaySec) * power(2, GREATEST(attempts - 1, 0)) * interval '1 second',
-         updated_at = NOW()
+     SET status = 'failed', error = $(error)::jsonb, updated_at = NOW()
      WHERE ${OWNED_BY_CLAIM}`,
-    {
-      ...claimParams(run),
-      error: JSON.stringify(serializeImportError(err)),
-      delaySec: retryDelaySec,
-    },
+    { ...claimParams(run), error: JSON.stringify(serializeImportError(err)) },
   )
   return updated === 1
 }

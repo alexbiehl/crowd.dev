@@ -1,68 +1,33 @@
-import { TinybirdClient } from '@crowd/database'
-import { getServiceLogger } from '@crowd/logging'
+import { Config } from '@crowd/archetype-standard'
+import { Options, ServiceWorker } from '@crowd/archetype-worker'
+import { SlackChannel } from '@crowd/slack'
 
 import { getPackagesTinybirdToken, getScarfLfxImportConfig } from '../config'
-import { getPackagesDb } from '../db'
-import { runScarfLfxImport } from '../scarf-lfx'
-import { createObjectStore, createS3Client, parseS3Uri } from '../scarf-lfx/s3'
+import { scheduleScarfLfxDiscovery } from '../scarf-lfx/schedule'
 
-const log = getServiceLogger()
-
-const JOB_POLL_MS = 5000
-
-let shuttingDown = false
-
-const shutdown = async () => {
-  if (shuttingDown) return
-  shuttingDown = true
-  log.info('Shutting down scarf-lfx-import...')
+// Own ServiceWorker rather than the shared one in ../service, like blast-radius-worker: the
+// activity cap is the import concurrency. Each running import holds one slot for the whole
+// Tinybird job, so 3 allows 3 Tinybird jobs at once, or 2 plus a discovery pass.
+const config: Config = {
+  envvars: [],
+  producer: { enabled: false },
+  temporal: { enabled: true },
+  redis: { enabled: false },
 }
 
-process.on('SIGINT', shutdown)
-process.on('SIGTERM', shutdown)
-
-const main = async () => {
-  log.info('scarf-lfx-import starting...')
-
-  const config = getScarfLfxImportConfig()
-  const location = parseS3Uri(config.s3.uri)
-
-  const qx = await getPackagesDb()
-  await qx.selectOne('SELECT 1')
-  log.info('Connected to packages-db.')
-
-  log.info(
-    {
-      bucket: location.bucket,
-      prefix: location.prefix,
-      concurrency: config.concurrency,
-      lookbackDays: config.lookbackDays,
-    },
-    'Starting scarf-lfx-import loops',
-  )
-
-  await runScarfLfxImport(
-    {
-      qx,
-      location,
-      store: createObjectStore(createS3Client(config.s3)),
-      tinybird: new TinybirdClient(getPackagesTinybirdToken()),
-      presignTtlSec: config.s3.presignTtlSec,
-      jobTimeoutSec: config.jobTimeoutSec,
-      jobPollMs: JOB_POLL_MS,
-      now: () => new Date(),
-      isShuttingDown: () => shuttingDown,
-      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    },
-    config,
-    () => shuttingDown,
-  )
-
-  log.info('scarf-lfx-import stopped.')
-  process.exit(0)
+const options: Options = {
+  postgres: { enabled: false }, // packages-db is managed via getPackagesDb()
+  maxConcurrentActivityTaskExecutions: 3,
+  alertChannel: SlackChannel.CDP_AKRITES_ALERTS,
 }
 
-main().catch((err) => {
-  log.error({ err }, 'scarf-lfx-import fatal error')
-  process.exit(1)
+const svc = new ServiceWorker(config, options)
+
+setImmediate(async () => {
+  // Fail at startup, not on the first activity, when the S3 or Tinybird env is missing.
+  getScarfLfxImportConfig()
+  getPackagesTinybirdToken()
+  await svc.init()
+  await scheduleScarfLfxDiscovery(svc)
+  await svc.start()
 })

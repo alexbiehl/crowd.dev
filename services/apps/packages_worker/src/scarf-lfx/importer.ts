@@ -1,11 +1,11 @@
 import { QueryExecutor } from '@crowd/data-access-layer/src/queryExecutor'
-import { TinybirdClient, TinybirdJob } from '@crowd/database'
+import { TinybirdClient } from '@crowd/database'
 import { getServiceChildLogger } from '@crowd/logging'
 
 import { markImporting, recordTinybirdJob } from './ledger'
 import { ObjectStore, parseS3Uri } from './s3'
 import { TABLE_TARGETS, cascadeSql, isWithinTtl, replaceCondition, verificationSql } from './tables'
-import { ImportResult, LedgerRun } from './types'
+import { ImportedJob, LedgerRun } from './types'
 
 const log = getServiceChildLogger('scarf-lfx-importer')
 
@@ -22,7 +22,6 @@ export interface ImportDeps {
   jobTimeoutSec: number
   jobPollMs: number
   now: () => Date
-  isShuttingDown: () => boolean
 }
 
 export class LostClaimError extends Error {
@@ -80,9 +79,9 @@ export async function precheckParquet(store: ObjectStore, run: LedgerRun): Promi
 
 function verifyAppend(
   run: LedgerRun,
-  job: TinybirdJob,
+  job: ImportedJob,
 ): { importedRows: number; importedDownloadsCount: number | null } {
-  const appended = toNumber(job.statistics?.row_count)
+  const appended = job.appendedRows
   if (appended === null) {
     throw new VerificationError('Tinybird job has no statistics.row_count to confirm the append')
   }
@@ -93,12 +92,11 @@ function verifyAppend(
 export async function verifyImport(
   deps: ImportDeps,
   run: LedgerRun,
-  job: TinybirdJob,
+  job: ImportedJob,
 ): Promise<{ importedRows: number; importedDownloadsCount: number | null }> {
-  if ((job.quarantine_rows ?? 0) > 0 || (job.invalid_lines ?? 0) > 0) {
+  if (job.quarantineRows > 0 || job.invalidLines > 0) {
     throw new VerificationError(
-      `Tinybird quarantined ${job.quarantine_rows ?? 0} rows and rejected ` +
-        `${job.invalid_lines ?? 0} lines`,
+      `Tinybird quarantined ${job.quarantineRows} rows and rejected ${job.invalidLines} lines`,
     )
   }
 
@@ -130,10 +128,14 @@ export async function verifyImport(
   return { importedRows, importedDownloadsCount }
 }
 
-export async function importRun(deps: ImportDeps, run: LedgerRun): Promise<ImportResult> {
+// Starts the Tinybird replace and waits for the job. shouldStop is polled with every status
+// check; when it returns true the wait stops with an error.
+export async function importToTinybird(
+  deps: ImportDeps,
+  run: LedgerRun,
+  shouldStop: () => boolean,
+): Promise<ImportedJob> {
   const target = TABLE_TARGETS[run.table]
-  await precheckParquet(deps.store, run)
-
   const { bucket, prefix: key } = parseS3Uri(run.dataUri)
   const url = await deps.store.presignGet(bucket, key, deps.presignTtlSec)
   const condition = replaceCondition(run.table, run.day)
@@ -164,9 +166,13 @@ export async function importRun(deps: ImportDeps, run: LedgerRun): Promise<Impor
     jobId,
     deps.jobPollMs,
     deps.jobTimeoutSec * 1000,
-    deps.isShuttingDown,
+    shouldStop,
   )
-  const verified = await verifyImport(deps, run, job)
-
-  return { datasource: target.datasource, jobId, ...verified }
+  return {
+    datasource: target.datasource,
+    jobId,
+    quarantineRows: job.quarantine_rows ?? 0,
+    invalidLines: job.invalid_lines ?? 0,
+    appendedRows: toNumber(job.statistics?.row_count),
+  }
 }

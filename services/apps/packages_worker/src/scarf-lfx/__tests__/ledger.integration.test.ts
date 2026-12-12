@@ -4,14 +4,16 @@ import { QueryExecutor, pgpQx } from '@crowd/data-access-layer/src/queryExecutor
 import { getDbConnection } from '@crowd/database'
 
 import {
-  claimNextRun,
+  claimRun,
   insertDiscoveredRuns,
+  listRunsToImport,
   markDone,
   markFailed,
   markImporting,
+  releaseClaim,
   supersedeOlderPendingRuns,
 } from '../ledger'
-import { LedgerRun } from '../types'
+import { LedgerRun, LfxTable, RunKey } from '../types'
 import { FIXTURE_FROM_DAY, discoveredRun, ledgerStatuses } from './fixtures'
 
 // Integration test: hits the running packages-db. Skipped automatically when any of
@@ -23,8 +25,6 @@ const HAVE_DB =
   !!process.env.CROWD_PACKAGES_DB_DATABASE &&
   !!process.env.CROWD_PACKAGES_DB_PASSWORD
 
-const MAX_ATTEMPTS = 3
-const LEASE_MINUTES = 30
 const RUN_1 = '20261211T030000Z-aaaa0001'
 const RUN_2 = '20261211T090000Z-bbbb0002'
 const RUN_3 = '20261211T150000Z-cccc0003'
@@ -42,8 +42,12 @@ async function cleanupFixtures(qx: QueryExecutor): Promise<void> {
   })
 }
 
-function claim(qx: QueryExecutor, sinceDay = FIXTURE_FROM_DAY): Promise<LedgerRun | null> {
-  return claimNextRun(qx, { maxAttempts: MAX_ATTEMPTS, leaseMinutes: LEASE_MINUTES, sinceDay })
+function key(table: LfxTable, day: string, exportId: string): RunKey {
+  return { table, day, exportId }
+}
+
+function keys(runs: RunKey[]): string[] {
+  return runs.map((r) => `${r.table} ${r.day} ${r.exportId}`)
 }
 
 describe.skipIf(!HAVE_DB)('scarf_lfx_import_ledger', () => {
@@ -113,17 +117,17 @@ describe.skipIf(!HAVE_DB)('scarf_lfx_import_ledger', () => {
       })
     })
 
-    it('claims only the newest run of a table and day even before supersede ran', async () => {
+    it('lists and claims only the newest run of a table and day even before supersede ran', async () => {
       await insertDiscoveredRuns(qx, [
         discoveredRun('totals', '2099-12-10', RUN_2),
         discoveredRun('totals', '2099-12-10', RUN_1),
       ])
 
-      const first = await claim(qx)
-      const second = await claim(qx)
-
-      expect(first?.exportId).toBe(RUN_2)
-      expect(second).toBeNull()
+      expect(keys(await listRunsToImport(qx, FIXTURE_FROM_DAY))).toEqual([
+        `totals 2099-12-10 ${RUN_2}`,
+      ])
+      expect(await claimRun(qx, key('totals', '2099-12-10', RUN_1))).toBeNull()
+      expect((await claimRun(qx, key('totals', '2099-12-10', RUN_2)))?.exportId).toBe(RUN_2)
     })
 
     it('orders runs by the _SUCCESS created_at, not by the export_id text', async () => {
@@ -138,25 +142,28 @@ describe.skipIf(!HAVE_DB)('scarf_lfx_import_ledger', () => {
         'totals 2099-12-10 run-a': { status: 'pending', supersededBy: null },
         'totals 2099-12-10 run-b': { status: 'superseded', supersededBy: 'run-a' },
       })
-      expect((await claim(qx))?.exportId).toBe('run-a')
+      expect(keys(await listRunsToImport(qx, FIXTURE_FROM_DAY))).toEqual([
+        'totals 2099-12-10 run-a',
+      ])
     })
 
     it('does not re-import a done run', async () => {
       await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_1)])
-      const run = (await claim(qx)) as LedgerRun
+      const run = (await claimRun(qx, key('totals', '2099-12-10', RUN_1))) as LedgerRun
       await markDone(qx, run, importResult)
 
-      expect(await claim(qx)).toBeNull()
+      expect(await listRunsToImport(qx, FIXTURE_FROM_DAY)).toEqual([])
+      expect(await claimRun(qx, key('totals', '2099-12-10', RUN_1))).toBeNull()
     })
 
     it('imports a newer run over a done run and then supersedes the done run', async () => {
       await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_1)])
-      const older = (await claim(qx)) as LedgerRun
+      const older = (await claimRun(qx, key('totals', '2099-12-10', RUN_1))) as LedgerRun
       await markDone(qx, older, importResult)
 
       await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_2)])
       await supersedeOlderPendingRuns(qx, ['2099-12-10'])
-      const newer = (await claim(qx)) as LedgerRun
+      const newer = (await claimRun(qx, key('totals', '2099-12-10', RUN_2))) as LedgerRun
 
       expect(newer.exportId).toBe(RUN_2)
       expect((await ledgerStatuses(qx))[`totals 2099-12-10 ${RUN_1}`].status).toBe('done')
@@ -169,28 +176,16 @@ describe.skipIf(!HAVE_DB)('scarf_lfx_import_ledger', () => {
       })
     })
 
-    it('waits for an in-flight import before claiming a newer run of the same table and day', async () => {
-      await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_1)])
-      const inFlight = (await claim(qx)) as LedgerRun
-      await markImporting(qx, inFlight, 'package_downloads_daily_totals')
-      await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_2)])
-
-      expect(await claim(qx)).toBeNull()
-
-      await markDone(qx, inFlight, importResult)
-      expect((await claim(qx))?.exportId).toBe(RUN_2)
-    })
-
     it('never claims an older failed run once a newer run exists', async () => {
       await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_1)])
-      const failed = (await claim(qx)) as LedgerRun
-      await markFailed(qx, failed, new Error('Tinybird down'), 0)
+      const failed = (await claimRun(qx, key('totals', '2099-12-10', RUN_1))) as LedgerRun
+      await markFailed(qx, failed, 'Tinybird down')
       await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_3)])
       await supersedeOlderPendingRuns(qx, ['2099-12-10'])
 
-      const next = await claim(qx)
-
-      expect(next?.exportId).toBe(RUN_3)
+      expect(keys(await listRunsToImport(qx, FIXTURE_FROM_DAY))).toEqual([
+        `totals 2099-12-10 ${RUN_3}`,
+      ])
       expect((await ledgerStatuses(qx))[`totals 2099-12-10 ${RUN_1}`]).toEqual({
         status: 'superseded',
         supersededBy: RUN_3,
@@ -198,132 +193,79 @@ describe.skipIf(!HAVE_DB)('scarf_lfx_import_ledger', () => {
     })
   })
 
-  describe('retries', () => {
-    it('retries a failed run after its backoff until attempts run out', async () => {
+  describe('claims', () => {
+    it('lists an in-flight run again and hands it to the next claim', async () => {
       await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_1)])
+      const abandoned = (await claimRun(qx, key('totals', '2099-12-10', RUN_1))) as LedgerRun
+      await markImporting(qx, abandoned, 'package_downloads_daily_totals')
+      await new Promise((resolve) => setTimeout(resolve, 5))
 
-      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-        const run = (await claim(qx)) as LedgerRun
-        expect(run.attempts).toBe(attempt)
-        await markFailed(qx, run, new Error(`attempt ${attempt}`), 0)
-      }
+      expect(keys(await listRunsToImport(qx, FIXTURE_FROM_DAY))).toEqual([
+        `totals 2099-12-10 ${RUN_1}`,
+      ])
+      const reclaimed = (await claimRun(qx, key('totals', '2099-12-10', RUN_1))) as LedgerRun
 
-      expect(await claim(qx)).toBeNull()
-      const row = await qx.selectOne(
-        `SELECT status, attempts, error->>'message' AS message FROM scarf_lfx_import_ledger
-         WHERE day >= $(from)`,
-        { from: FIXTURE_FROM_DAY },
-      )
-      expect(row).toEqual({ status: 'failed', attempts: MAX_ATTEMPTS, message: 'attempt 3' })
-    })
-
-    it('keeps a failed run back until next_attempt_at passes', async () => {
-      await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_1)])
-      const run = (await claim(qx)) as LedgerRun
-      await markFailed(qx, run, new Error('rate limited'), 600)
-
-      expect(await claim(qx)).toBeNull()
-    })
-
-    it('reclaims a run whose worker stopped renewing its lease', async () => {
-      await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_1)])
-      const abandoned = (await claim(qx)) as LedgerRun
-      await qx.result(
-        `UPDATE scarf_lfx_import_ledger
-         SET processing_started_at = NOW() - interval '31 minutes' WHERE day >= $(from)`,
-        { from: FIXTURE_FROM_DAY },
-      )
-
-      const reclaimed = (await claim(qx)) as LedgerRun
-
-      expect(reclaimed.exportId).toBe(RUN_1)
       expect(reclaimed.attempts).toBe(2)
       expect(await markDone(qx, abandoned, importResult)).toBe(false)
       expect(await markDone(qx, reclaimed, importResult)).toBe(true)
     })
 
-    it('stops reclaiming an abandoned run once its attempts are used up', async () => {
+    it('keeps ownership after the run passes through a Temporal payload', async () => {
       await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_1)])
-      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-        await qx.result(
-          `UPDATE scarf_lfx_import_ledger
-           SET processing_started_at = NOW() - interval '31 minutes' WHERE day >= $(from)`,
-          { from: FIXTURE_FROM_DAY },
-        )
-        expect((await claim(qx))?.attempts).toBe(attempt)
-      }
-      await qx.result(
-        `UPDATE scarf_lfx_import_ledger
-         SET processing_started_at = NOW() - interval '31 minutes' WHERE day >= $(from)`,
+      const run = (await claimRun(qx, key('totals', '2099-12-10', RUN_1))) as LedgerRun
+      const fromPayload = JSON.parse(JSON.stringify(run)) as LedgerRun
+
+      expect(typeof fromPayload.processingStartedAt).toBe('string')
+      expect(await markImporting(qx, fromPayload, 'package_downloads_daily_totals')).toBe(true)
+      expect(await markDone(qx, fromPayload, importResult)).toBe(true)
+    })
+
+    it('keeps a failed run out of the import list and records the error', async () => {
+      await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_1)])
+      const run = (await claimRun(qx, key('totals', '2099-12-10', RUN_1))) as LedgerRun
+
+      expect(await markFailed(qx, run, 'rate limited')).toBe(true)
+
+      expect(await listRunsToImport(qx, FIXTURE_FROM_DAY)).toEqual([])
+      expect(await claimRun(qx, key('totals', '2099-12-10', RUN_1))).toBeNull()
+      const row = await qx.selectOne(
+        `SELECT status, attempts, error->>'message' AS message FROM scarf_lfx_import_ledger
+         WHERE day >= $(from)`,
         { from: FIXTURE_FROM_DAY },
       )
+      expect(row).toEqual({ status: 'failed', attempts: 1, message: 'rate limited' })
+    })
 
-      expect(await claim(qx)).toBeNull()
+    it('puts a cancelled run back to pending without counting the attempt', async () => {
+      await insertDiscoveredRuns(qx, [discoveredRun('totals', '2099-12-10', RUN_1)])
+      const run = (await claimRun(qx, key('totals', '2099-12-10', RUN_1))) as LedgerRun
+      await markImporting(qx, run, 'package_downloads_daily_totals')
+
+      expect(await releaseClaim(qx, run)).toBe(true)
+
+      expect(keys(await listRunsToImport(qx, FIXTURE_FROM_DAY))).toEqual([
+        `totals 2099-12-10 ${RUN_1}`,
+      ])
+      const row = await qx.selectOne(
+        `SELECT status, attempts FROM scarf_lfx_import_ledger WHERE day >= $(from)`,
+        { from: FIXTURE_FROM_DAY },
+      )
+      expect(row).toEqual({ status: 'pending', attempts: 0 })
     })
   })
 
-  describe('claim window', () => {
-    it('only claims runs on or after the given day', async () => {
+  describe('lookback window', () => {
+    it('only lists runs on or after the given day', async () => {
       await insertDiscoveredRuns(qx, [
         discoveredRun('totals', '2099-12-01', RUN_1),
         discoveredRun('totals', '2099-12-10', RUN_1),
+        discoveredRun('versions', '2099-12-10', RUN_1),
       ])
 
-      expect((await claim(qx, '2099-12-05'))?.day).toBe('2099-12-10')
-      expect(await claim(qx, '2099-12-05')).toBeNull()
-    })
-  })
-
-  describe('claim race', () => {
-    it('hands every claimable run to exactly one of many parallel workers', async () => {
-      const days = ['2099-12-01', '2099-12-02', '2099-12-03', '2099-12-04', '2099-12-05']
-      const tables = ['totals', 'versions', 'countries', 'companies'] as const
-      await insertDiscoveredRuns(
-        qx,
-        days.flatMap((day) =>
-          tables.flatMap((table) => [
-            discoveredRun(table, day, RUN_1),
-            discoveredRun(table, day, RUN_2),
-          ]),
-        ),
-      )
-
-      const claimedByWorker = await Promise.all(
-        Array.from({ length: 12 }, async () => {
-          const claimed: string[] = []
-          for (let run = await claim(qx); run; run = await claim(qx)) {
-            claimed.push(`${run.table} ${run.day} ${run.exportId}`)
-          }
-          return claimed
-        }),
-      )
-
-      const all = claimedByWorker.flat()
-      expect(all).toHaveLength(days.length * tables.length)
-      expect(new Set(all).size).toBe(all.length)
-      expect(all.every((key) => key.endsWith(RUN_2))).toBe(true)
-      const statuses = await qx.select(
-        `SELECT status, count(*)::int AS n FROM scarf_lfx_import_ledger
-         WHERE day >= $(from) GROUP BY status ORDER BY status`,
-        { from: FIXTURE_FROM_DAY },
-      )
-      expect(statuses).toEqual([
-        { status: 'claimed', n: 20 },
-        { status: 'pending', n: 20 },
+      expect(keys(await listRunsToImport(qx, '2099-12-05'))).toEqual([
+        `totals 2099-12-10 ${RUN_1}`,
+        `versions 2099-12-10 ${RUN_1}`,
       ])
-    })
-
-    it('lets only one worker win when many race for runs of the same table and day', async () => {
-      await insertDiscoveredRuns(qx, [
-        discoveredRun('downloaders', '2099-12-10', RUN_1),
-        discoveredRun('downloaders', '2099-12-10', RUN_2),
-        discoveredRun('downloaders', '2099-12-10', RUN_3),
-      ])
-
-      const results = await Promise.all(Array.from({ length: 10 }, () => claim(qx)))
-
-      const winners = results.filter((r): r is LedgerRun => r !== null)
-      expect(winners.map((r) => r.exportId)).toEqual([RUN_3])
     })
   })
 })

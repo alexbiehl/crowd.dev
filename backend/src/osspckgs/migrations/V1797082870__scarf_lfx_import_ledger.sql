@@ -1,7 +1,7 @@
 -- scarf-lfx-import
 --
 -- One row per (day, table, export run) of the Scarf LFX aggregates export, tracked by the
--- scarf-lfx-import worker (services/apps/packages_worker/src/scarf-lfx).
+-- scarf-lfx-import Temporal workflows (services/apps/packages_worker/src/scarf-lfx).
 --
 -- Partitioned daily via pg_partman (extension + schema already created in
 -- V1780231200__npm_worker.sql). Days before the first partition land in the default partition.
@@ -25,7 +25,6 @@ CREATE TABLE IF NOT EXISTS scarf_lfx_import_ledger (
     export_duration_ms        BIGINT,
     exported_at               TIMESTAMPTZ NOT NULL,
     attempts                  INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     processing_started_at     TIMESTAMPTZ,
     tinybird_datasource       TEXT,
     tinybird_job_id           TEXT,
@@ -40,9 +39,9 @@ CREATE TABLE IF NOT EXISTS scarf_lfx_import_ledger (
 )
 PARTITION BY RANGE (day);
 
-CREATE INDEX IF NOT EXISTS scarf_lfx_import_ledger_claimable_idx
-    ON scarf_lfx_import_ledger (status, next_attempt_at)
-    WHERE status IN ('pending', 'claimed', 'importing', 'failed');
+CREATE INDEX IF NOT EXISTS scarf_lfx_import_ledger_importable_idx
+    ON scarf_lfx_import_ledger (status, day)
+    WHERE status IN ('pending', 'claimed', 'importing');
 
 -- Retention must stay longer than SCARF_LFX_LOOKBACK_DAYS, or discovery re-imports dropped days.
 DO $$

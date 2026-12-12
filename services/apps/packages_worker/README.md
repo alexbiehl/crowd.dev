@@ -37,10 +37,10 @@ match or the jobs are never picked up.
 | `osv-worker`               | `osv-worker`               | `osv/`                                       | `osv-advisories-sync` 03:30                                                                                                                                                                                                                                                                |
 | `security-contacts-worker` | `security-contacts-worker` | `security-contacts/`, `member-contributors/` | `security-contacts-ingestion` 06:00, `reporting-protocol-ingestion` 07:00, `governance-file-contributors-sync` 05:00, `git-activity-contributors-full-sync` 1st and 15th 06:00, `git-activity-contributors-incremental-sync` other days 06:00, `github-contributors-weekly-sync` Sun 07:00 |
 | `blast-radius-worker`      | `blast-radius-worker`      | `blast-radius/`                              | None: jobs start from the public API (`submitBlastRadiusJob`)                                                                                                                                                                                                                              |
+| `scarf-lfx-import`         | `scarf-lfx-import`         | `scarf-lfx/`                                 | `scarf-lfx-discovery` every 5 minutes: finds new Scarf LFX export runs in S3 and starts one `importScarfLfxRun` workflow per table and day, which replaces that day in Tinybird                                                                                                            |
 | `criticality-worker`       | none                       | `criticality/`                               | None: a long-running process that holds a `packages-db` connection. Impact ranking runs in the weekly deps.dev bootstrap or with `pnpm run:impact`, both calling `rank_packages_chunked()`; PageRank runs with `pnpm dev:pagerank`                                                         |
 | `github-repos-enricher`    | none                       | `enricher/`                                  | None: a continuous loop that enriches GitHub repos (activity snapshot, well-known files)                                                                                                                                                                                                   |
 | `dockerhub-sync`           | none                       | `dockerhub/`                                 | None: a long-running sync of Docker Hub repositories and pulls                                                                                                                                                                                                                             |
-| `scarf-lfx-import`         | none                       | `scarf-lfx/`                                 | None: a long-running loop that finds new Scarf LFX export runs in S3 and replaces each day in Tinybird                                                                                                                                                                                     |
 
 One-off backfills, run by hand: `maven-backfill`, `maven-repo-url-backfill` and
 `stewardship-backfill` (`src/bin/`).
@@ -75,7 +75,8 @@ progress in `repo_contributors_sync_state`, the GitHub sync records `github_cont
 on `repos`, and the governance file sync keeps no progress and rescans on each run. Bootstrap runs
 are tracked in `osspckgs_ingest_jobs`. `scarf-lfx-import` records every export run it finds, and
 whether it was imported, superseded or failed, in `scarf_lfx_import_ledger`, partitioned by day
-with pg_partman (90 days kept).
+with pg_partman (90 days kept). The ledger, not Temporal history, decides which run of a day is
+imported; the workflows only carry the run's table, day and export ID.
 
 ## Running locally
 

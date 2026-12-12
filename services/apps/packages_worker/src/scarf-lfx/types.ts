@@ -55,6 +55,12 @@ export interface DiscoveredRun {
   exportedAt: string
 }
 
+export interface RunKey {
+  day: string
+  table: LfxTable
+  exportId: string
+}
+
 export interface LedgerRun {
   day: string
   table: LfxTable
@@ -65,7 +71,17 @@ export interface LedgerRun {
   downloadsCount: number | null
   packages: number | null
   attempts: number
-  processingStartedAt: Date
+  // ISO string so the run survives Temporal's JSON payloads between activities.
+  processingStartedAt: string
+}
+
+// The parts of a finished Tinybird job that verifyImport reads.
+export interface ImportedJob {
+  datasource: string
+  jobId: string
+  quarantineRows: number
+  invalidLines: number
+  appendedRows: number | null
 }
 
 export interface ImportResult {

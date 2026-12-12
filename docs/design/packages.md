@@ -35,7 +35,8 @@ sends its enrichment fields back to `packages` through Kafka. Tinybird is also a
 activity contributor sync in `security-contacts-worker` reads a commit contributor snapshot from
 Tinybird (`CROWD_PACKAGES_TB_TOKEN`) before writing to `packages-db`. `scarf-lfx-import` goes the
 other way: it reads Scarf's daily LFX download exports from S3 and replaces each day in the
-`package_downloads_daily_*` Tinybird datasources, keeping its progress in `packages-db`.
+`package_downloads_daily_*` Tinybird datasources from Temporal workflows on its own task queue,
+keeping its progress in `packages-db`.
 
 ```mermaid
 flowchart LR
@@ -107,7 +108,7 @@ flowchart LR
     sli -->|"daily downloads"| tb
 ```
 
-`github-repos-enricher`, `dockerhub-sync` and `scarf-lfx-import` are plain long-running loops, not Temporal workers,
+`github-repos-enricher` and `dockerhub-sync` are plain long-running loops, not Temporal workers,
 and `criticality-worker` keeps a connection open while ranking runs from scripts and SQL
 functions. Schedules and task queues per entry point are listed in the worker README.
 

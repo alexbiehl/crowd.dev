@@ -1,5 +1,7 @@
 import { LlmModelType } from '@crowd/types'
 
+import { IMPORT_ACTIVITY_TIMEOUT_SEC } from './scarf-lfx/retryPolicy'
+
 function requireEnv(name: string): string {
   const val = process.env[name]
   if (!val) throw new Error(`Missing required environment variable: ${name}`)
@@ -172,17 +174,15 @@ export function getScarfLfxImportConfig() {
       secretAccessKey: requireEnv('SCARF_LFX_S3_SECRET_ACCESS_KEY'),
       presignTtlSec: requireEnvInt('SCARF_LFX_PRESIGN_TTL_SEC'),
     },
-    concurrency: requireEnvInt('SCARF_LFX_IMPORT_CONCURRENCY'),
-    discoveryIntervalSec: requireEnvInt('SCARF_LFX_DISCOVERY_INTERVAL_SEC'),
-    idleSleepSec: requireEnvInt('SCARF_LFX_IDLE_SLEEP_SEC'),
     lookbackDays: requireEnvInt('SCARF_LFX_LOOKBACK_DAYS'),
-    maxAttempts: requireEnvInt('SCARF_LFX_MAX_ATTEMPTS'),
-    retryDelaySec: requireEnvInt('SCARF_LFX_RETRY_DELAY_SEC'),
-    leaseMinutes: requireEnvInt('SCARF_LFX_LEASE_MINUTES'),
     jobTimeoutSec: requireEnvInt('SCARF_LFX_JOB_TIMEOUT_SEC'),
   }
-  if (config.leaseMinutes * 60 <= config.jobTimeoutSec) {
-    throw new Error('SCARF_LFX_LEASE_MINUTES must be longer than SCARF_LFX_JOB_TIMEOUT_SEC')
+  // Leaves 5 minutes of the import activity for the presign, the import call and the last poll.
+  if (config.jobTimeoutSec > IMPORT_ACTIVITY_TIMEOUT_SEC - 300) {
+    throw new Error(
+      `SCARF_LFX_JOB_TIMEOUT_SEC must be at most ${IMPORT_ACTIVITY_TIMEOUT_SEC - 300} ` +
+        'so the import activity does not time out first',
+    )
   }
   if (config.s3.presignTtlSec <= config.jobTimeoutSec) {
     throw new Error('SCARF_LFX_PRESIGN_TTL_SEC must be longer than SCARF_LFX_JOB_TIMEOUT_SEC')

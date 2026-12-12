@@ -3,11 +3,17 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { QueryExecutor, pgpQx } from '@crowd/data-access-layer/src/queryExecutor'
 import { getDbConnection } from '@crowd/database'
 
-import { ImportDeps } from '../importer'
-import { processNextRun } from '../index'
-import { insertDiscoveredRuns } from '../ledger'
+import {
+  ImportDeps,
+  LostClaimError,
+  VerificationError,
+  importToTinybird,
+  precheckParquet,
+  verifyImport,
+} from '../importer'
+import { claimRun, insertDiscoveredRuns, markDone } from '../ledger'
 import { TABLE_TARGETS } from '../tables'
-import { DiscoveredRun, LfxTable } from '../types'
+import { DiscoveredRun, LedgerRun, LfxTable } from '../types'
 import { FakeObjectStore, FakeTinybird, fakeObjectStore, fakeTinybird } from './fakes'
 import { FIXTURE_FROM_DAY, discoveredRun } from './fixtures'
 
@@ -21,7 +27,6 @@ const HAVE_DB =
   !!process.env.CROWD_PACKAGES_DB_PASSWORD
 
 const RUN_1 = '20261211T030000Z-aaaa0001'
-const CONFIG = { maxAttempts: 3, leaseMinutes: 30, retryDelaySec: 60, lookbackDays: 60 }
 const NOW = new Date('2099-12-11T12:00:00Z')
 
 async function cleanupFixtures(qx: QueryExecutor): Promise<void> {
@@ -38,11 +43,10 @@ function matching(run: DiscoveredRun) {
   }
 }
 
-describe.skipIf(!HAVE_DB)('processNextRun', () => {
+describe.skipIf(!HAVE_DB)('scarf-lfx import steps', () => {
   let qx: QueryExecutor
   let store: FakeObjectStore
   let tinybird: FakeTinybird
-  let shuttingDown: boolean
 
   beforeAll(async () => {
     const conn = await getDbConnection({
@@ -63,7 +67,6 @@ describe.skipIf(!HAVE_DB)('processNextRun', () => {
   beforeEach(async () => {
     await cleanupFixtures(qx)
     store = fakeObjectStore()
-    shuttingDown = false
   })
 
   function deps(): ImportDeps {
@@ -75,7 +78,6 @@ describe.skipIf(!HAVE_DB)('processNextRun', () => {
       jobTimeoutSec: 60,
       jobPollMs: 5000,
       now: () => NOW,
-      isShuttingDown: () => shuttingDown,
     }
   }
 
@@ -84,7 +86,7 @@ describe.skipIf(!HAVE_DB)('processNextRun', () => {
     day: string,
     overrides: Partial<DiscoveredRun> = {},
     parquet: { rows?: number; columns?: string[] } = {},
-  ): Promise<DiscoveredRun> {
+  ): Promise<LedgerRun> {
     const run = discoveredRun(table, day, RUN_1, overrides)
     await insertDiscoveredRuns(qx, [run])
     store.parquet.set(run.dataUri.replace('s3://', ''), {
@@ -92,7 +94,14 @@ describe.skipIf(!HAVE_DB)('processNextRun', () => {
       columns: parquet.columns ?? TABLE_TARGETS[table].columns,
     })
     tinybird = fakeTinybird(matching(run))
-    return run
+    return (await claimRun(qx, { table, day, exportId: RUN_1 })) as LedgerRun
+  }
+
+  // The steps importScarfLfxRun runs, one activity each, without the Temporal wrapper.
+  async function importAndVerify(run: LedgerRun) {
+    await precheckParquet(store, run)
+    const job = await importToTinybird(deps(), run, () => false)
+    return verifyImport(deps(), run, job)
   }
 
   async function ledgerRow() {
@@ -107,9 +116,13 @@ describe.skipIf(!HAVE_DB)('processNextRun', () => {
   }
 
   it('replaces one day of a table and marks the run done after Tinybird confirms the counts', async () => {
-    await seedRun('totals', '2099-12-10')
+    const run = await seedRun('totals', '2099-12-10')
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('done')
+    const job = await importToTinybird(deps(), run, () => false)
+    const verified = await verifyImport(deps(), run, job)
+    expect(
+      await markDone(qx, run, { datasource: job.datasource, jobId: job.jobId, ...verified }),
+    ).toBe(true)
 
     expect(tinybird.imports).toEqual([
       {
@@ -134,82 +147,94 @@ describe.skipIf(!HAVE_DB)('processNextRun', () => {
   })
 
   it('waits for the Tinybird job with the configured poll interval and timeout', async () => {
-    await seedRun('versions', '2099-12-10')
+    const run = await seedRun('versions', '2099-12-10')
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('done')
+    await importAndVerify(run)
+
     expect(tinybird.waits).toEqual([{ jobId: 'job-1', pollMs: 5000, timeoutMs: 60_000 }])
   })
 
-  it('releases the claim instead of failing the run when the worker shuts down', async () => {
-    await seedRun('totals', '2099-12-10')
-    tinybird.job = { id: 'job-1', status: 'working' }
-    tinybird.waitForJobCompletion = async (jobId) => {
-      shuttingDown = true
-      throw new Error(`Stopped waiting for job ${jobId}`)
+  it('stops waiting when the activity is cancelled and leaves the job on the ledger row', async () => {
+    const run = await seedRun('totals', '2099-12-10')
+    tinybird.waitForJobCompletion = async (jobId, _pollMs, _timeoutMs, shouldStop) => {
+      if (shouldStop?.()) throw new Error(`Stopped waiting for job ${jobId}`)
+      throw new Error('shouldStop was not passed through')
     }
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('released')
-    expect(await ledgerRow()).toMatchObject({ status: 'pending', attempts: 0, error: null })
+    await expect(importToTinybird(deps(), run, () => true)).rejects.toThrow(
+      'Stopped waiting for job job-1',
+    )
+    expect(await ledgerRow()).toMatchObject({ status: 'importing', jobId: 'job-1' })
   })
 
-  it('fails the run when Tinybird has fewer downloads than _SUCCESS', async () => {
+  it('does not start a Tinybird job once the claim was taken over', async () => {
+    const stale = await seedRun('totals', '2099-12-10')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    await claimRun(qx, { table: 'totals', day: '2099-12-10', exportId: RUN_1 })
+
+    await expect(importToTinybird(deps(), stale, () => false)).rejects.toThrow(LostClaimError)
+    expect(tinybird.imports).toEqual([])
+  })
+
+  it('fails the check when Tinybird has fewer downloads than _SUCCESS', async () => {
     const run = await seedRun('countries', '2099-12-10')
     tinybird.answer = () => [{ rows: run.rows, downloadsCount: 28, packages: run.packages }]
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('failed')
-    expect(await ledgerRow()).toMatchObject({
-      status: 'failed',
-      error: 'package_downloads_daily_countries downloadsCount: Tinybird has 28, _SUCCESS says 29',
-    })
+    await expect(importAndVerify(run)).rejects.toThrow(
+      new VerificationError(
+        'package_downloads_daily_countries downloadsCount: Tinybird has 28, _SUCCESS says 29',
+      ),
+    )
   })
 
-  it('fails the run when Tinybird quarantined rows', async () => {
-    await seedRun('companies', '2099-12-10')
+  it('fails the check when Tinybird quarantined rows', async () => {
+    const run = await seedRun('companies', '2099-12-10')
     tinybird.job = { id: 'job-1', status: 'done', quarantine_rows: 3, invalid_lines: 0 }
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('failed')
-    expect((await ledgerRow()).error).toBe('Tinybird quarantined 3 rows and rejected 0 lines')
+    await expect(importAndVerify(run)).rejects.toThrow(
+      new VerificationError('Tinybird quarantined 3 rows and rejected 0 lines'),
+    )
   })
 
-  it('fails the run when the Tinybird job errors', async () => {
-    await seedRun('totals', '2099-12-10')
+  it('fails the import when the Tinybird job errors', async () => {
+    const run = await seedRun('totals', '2099-12-10')
     tinybird.job = { id: 'job-1', status: 'error', error: 'replace_condition is invalid' }
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('failed')
-    expect((await ledgerRow()).error).toBe(
+    await expect(importAndVerify(run)).rejects.toThrow(
       'Tinybird job job-1 failed: replace_condition is invalid',
     )
   })
 
-  it('fails the run when the Tinybird job outlives the timeout', async () => {
-    await seedRun('totals', '2099-12-10')
+  it('fails the import when the Tinybird job outlives the timeout', async () => {
+    const run = await seedRun('totals', '2099-12-10')
     tinybird.job = { id: 'job-1', status: 'working' }
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('failed')
-    expect((await ledgerRow()).error).toBe(
+    await expect(importAndVerify(run)).rejects.toThrow(
       'Timeout waiting for job job-1 to complete after 60000ms',
     )
   })
 
   it('fails before calling Tinybird when the Parquet row count differs from _SUCCESS', async () => {
-    await seedRun('totals', '2099-12-10', {}, { rows: 5 })
+    const run = await seedRun('totals', '2099-12-10', {}, { rows: 5 })
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('failed')
+    await expect(importAndVerify(run)).rejects.toThrow(
+      new VerificationError('Parquet row count: the file has 5, _SUCCESS says 4'),
+    )
     expect(tinybird.imports).toEqual([])
-    expect((await ledgerRow()).error).toBe('Parquet row count: the file has 5, _SUCCESS says 4')
   })
 
   it('fails before calling Tinybird when the Parquet file misses a column', async () => {
-    await seedRun(
+    const run = await seedRun(
       'companies',
       '2099-12-10',
       {},
       { columns: ['packageId', 'date', 'downloadsCount'] },
     )
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('failed')
+    await expect(importAndVerify(run)).rejects.toThrow(
+      new VerificationError('Parquet file is missing columns: companyId, domain'),
+    )
     expect(tinybird.imports).toEqual([])
-    expect((await ledgerRow()).error).toBe('Parquet file is missing columns: companyId, domain')
   })
 
   it('checks the uniques rollup after replacing downloaders', async () => {
@@ -219,9 +244,10 @@ describe.skipIf(!HAVE_DB)('processNextRun', () => {
         ? [{ rows: 1, packages: 1 }]
         : [{ rows: run.rows, downloadsCount: null, packages: run.packages }]
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('failed')
-    expect((await ledgerRow()).error).toBe(
-      'package_downloads_daily_uniques_ds packages: Tinybird has 1, _SUCCESS says 2',
+    await expect(importAndVerify(run)).rejects.toThrow(
+      new VerificationError(
+        'package_downloads_daily_uniques_ds packages: Tinybird has 1, _SUCCESS says 2',
+      ),
     )
   })
 
@@ -232,58 +258,51 @@ describe.skipIf(!HAVE_DB)('processNextRun', () => {
         ? [{ rows: 2, packages: run.packages }]
         : [{ rows: 0, downloadsCount: null, packages: 0 }]
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('done')
+    await importAndVerify(run)
+
     expect(tinybird.imports[0].options.replaceCondition).toBe('toYYYYMMDD(date) = 20991101')
   })
 
   it('appends company attributes and confirms the row count from the Tinybird job', async () => {
-    await seedRun('company_attributes', '2099-12-10', {
+    const run = await seedRun('company_attributes', '2099-12-10', {
       rows: 3,
       downloadsCount: null,
       packages: null,
     })
     tinybird.job = { id: 'job-1', status: 'done', statistics: { row_count: 3 } }
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('done')
+    expect(await importAndVerify(run)).toEqual({ importedRows: 3, importedDownloadsCount: null })
     expect(tinybird.imports[0].options).toEqual({
       mode: 'append',
       format: 'parquet',
       replaceCondition: undefined,
     })
     expect(tinybird.sql).toEqual([])
-    expect(await ledgerRow()).toMatchObject({ status: 'done', importedRows: 3 })
   })
 
   it('fails an append when Tinybird appended a different number of rows', async () => {
-    await seedRun('company_attributes', '2099-12-10', {
+    const run = await seedRun('company_attributes', '2099-12-10', {
       rows: 3,
       downloadsCount: null,
       packages: null,
     })
     tinybird.job = { id: 'job-1', status: 'done', statistics: { row_count: 2 } }
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('failed')
-    expect((await ledgerRow()).error).toBe(
-      'scarf_companies appended rows: Tinybird has 2, _SUCCESS says 3',
+    await expect(importAndVerify(run)).rejects.toThrow(
+      new VerificationError('scarf_companies appended rows: Tinybird has 2, _SUCCESS says 3'),
     )
   })
 
   it('fails an append when the Tinybird job reports no row count', async () => {
-    await seedRun('company_attributes', '2099-12-10', {
+    const run = await seedRun('company_attributes', '2099-12-10', {
       rows: 3,
       downloadsCount: null,
       packages: null,
     })
     tinybird.job = { id: 'job-1', status: 'done' }
 
-    expect(await processNextRun(deps(), CONFIG)).toBe('failed')
-    expect((await ledgerRow()).error).toBe(
-      'Tinybird job has no statistics.row_count to confirm the append',
+    await expect(importAndVerify(run)).rejects.toThrow(
+      new VerificationError('Tinybird job has no statistics.row_count to confirm the append'),
     )
-  })
-
-  it('returns idle when nothing is claimable', async () => {
-    tinybird = fakeTinybird(() => [])
-    expect(await processNextRun(deps(), CONFIG)).toBe('idle')
   })
 })
